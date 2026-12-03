@@ -96,7 +96,9 @@ export async function createBackend(options = {}) {
     db: () => worker.getD1Database('DB'),
     r2: () => worker.getR2Bucket('VAULT_FILES'),
     // 透传二进制/表单请求体(FormData、Buffer、Uint8Array)，用于文件上传与分片。
-    // 不做 JSON 序列化，也不预设 content-type，返回原始 Response 便于读取字节。
+    // 不做 JSON 序列化，也不预设 content-type。
+    // 响应体在 fetch 返回后立即缓冲:若留到断言处再读，并行负载下流可能已被
+    // 扰动(disturbed)，迟到的 json()/text() 会抛 "Body has already been read" 造成 flaky。
     raw: async (method, path, { body, headers = {}, init = {} } = {}) => {
       const response = await worker.dispatchFetch(new URL(path, url), {
         method,
@@ -106,12 +108,13 @@ export async function createBackend(options = {}) {
         redirect: 'manual',
         ...init,
       });
+      const buffer = Buffer.from(await response.arrayBuffer());
       return {
         status: response.status,
         headers: response.headers,
-        text: () => response.text(),
-        json: () => response.json(),
-        arrayBuffer: () => response.arrayBuffer(),
+        text: async () => buffer.toString('utf8'),
+        json: async () => JSON.parse(buffer.toString('utf8')),
+        arrayBuffer: async () => buffer,
       };
     },
     dispose: () => worker.dispose(),
