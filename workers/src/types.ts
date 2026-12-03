@@ -1,9 +1,11 @@
-import type { D1Database } from '@cloudflare/workers-types';
+import type { D1Database, R2Bucket } from '@cloudflare/workers-types';
 
 /** Worker 配置；密钥通过 wrangler secret 设置。 */
 export interface Env {
   DB: D1Database;
   ASSETS?: { fetch(request: Request): Promise<Response> };
+  /** 私密区文件存储（R2）；未配置时私密区文件上传/下载整体关闭（503）。 */
+  VAULT_FILES?: R2Bucket;
   TEAM_DOMAIN: string;
   POLICY_AUD: string;
   CF_ACCOUNT_ID: string;

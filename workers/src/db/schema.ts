@@ -70,6 +70,28 @@ const TABLES = [
     at INTEGER NOT NULL
   )`,
 
+  // vault_files:私密区已存文件的元数据(文件本体在 R2，这里只是索引)。
+  `CREATE TABLE IF NOT EXISTS vault_files (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    size         INTEGER NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    created_at   TEXT NOT NULL
+  )`,
+
+  // vault_uploads:进行中的 R2 分片上传(完成后删除；未完成的分片由 R2 7 天自动清理，
+  // 本表记录由 /files/init 顺带按 7 天清理)。
+  `CREATE TABLE IF NOT EXISTS vault_uploads (
+    id           TEXT PRIMARY KEY,      -- 即最终文件的 fileId
+    upload_id    TEXT NOT NULL,         -- R2 multipart upload id
+    key          TEXT NOT NULL,         -- R2 对象 key(f/{fileId})
+    name         TEXT NOT NULL,
+    size         INTEGER NOT NULL,
+    content_type TEXT NOT NULL,
+    total_parts  INTEGER NOT NULL,
+    created_at   TEXT NOT NULL
+  )`,
+
   // 索引:page 归属 + parent_id 树 + site 归属 + 私密区查询
   `CREATE INDEX IF NOT EXISTS idx_categories_page   ON categories(page_id)`,
   `CREATE INDEX IF NOT EXISTS idx_categories_parent ON categories(parent_id)`,

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+import type { R2Bucket } from '@cloudflare/workers-types';
 import type { Env } from '../types';
 import { ensureSchema } from '../db/schema';
 
@@ -24,6 +25,13 @@ const SESSION_SECONDS = 7 * 24 * 60 * 60;
 const FAILURE_WINDOW_SECONDS = 15 * 60;
 const MAX_FAILURES = 10;
 const MAX_ITEMS_PER_PAGE = 500;
+
+// 文件存储限额:
+// - 单文件 100MB;分片 10MB/片(100MB = 10 片),每个分片请求都远低于站点单请求上限;
+// - 无脚本表单直传 20MB(multipart/form-data 在内存中解析,需留足 128MB 内存余量)。
+const MAX_FILE_SIZE = 100 * 1024 * 1024;
+const PART_SIZE = 10 * 1024 * 1024;
+const MAX_FORM_UPLOAD = 20 * 1024 * 1024;
 
 type VaultEnv = { Bindings: Env };
 
@@ -112,6 +120,90 @@ function noticePage(message: string): string {
 </div>
 </main></body></html>`;
 }
+
+/**
+ * 大文件分段上传脚本(≤20MB 的文件不走此逻辑,直接表单直传)。
+ * 断点续传:已完成分片记在 localStorage,失败后重新点“上传”从断点继续,
+ * 不重复传已完成的分片;未完成的 R2 分片 7 天后自动清理,不产生垃圾计费。
+ * CSP 只放行本脚本的 sha256 哈希(CSP_SCRIPT_HASH),不放行其他内联/外部脚本。
+ */
+const UPLOADER_SCRIPT = `
+(function () {
+  var form = document.getElementById('upload-form');
+  var input = document.getElementById('upload-file');
+  var status = document.getElementById('upload-status');
+  if (!form || !input || !status) return;
+  var LIMIT = 20 * 1024 * 1024;
+  var PART = 10 * 1024 * 1024;
+  var MAX_RETRIES = 3;
+  form.addEventListener('submit', function (event) {
+    var file = input.files && input.files[0];
+    if (!file || file.size <= LIMIT) return; // 小文件走表单直传
+    event.preventDefault();
+    var btn = form.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    var key = 'vault-upload-' + file.size + '-' + file.name;
+    var state = null;
+    try { state = JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { state = null; }
+    (async function () {
+      try {
+        if (!state) {
+          status.textContent = '初始化分片…';
+          var ir = await fetch('/files/init', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: file.name, size: file.size, content_type: file.type || '' })
+          });
+          var idata = await ir.json();
+          if (!ir.ok || !idata.ok) throw new Error(idata.error || String(ir.status));
+          state = { fileId: idata.fileId, uploadId: idata.uploadId, totalParts: idata.totalParts, done: {} };
+        } else {
+          status.textContent = '断点续传:' + Object.keys(state.done).length + '/' + state.totalParts + ' 片已完成';
+        }
+        for (var n = 1; n <= state.totalParts; n++) {
+          if (state.done[n]) continue;
+          var etag = null;
+          for (var attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+            try {
+              var res = await fetch(
+                '/files/part?fileId=' + state.fileId +
+                  '&uploadId=' + encodeURIComponent(state.uploadId) +
+                  '&partNumber=' + n,
+                { method: 'PUT', body: file.slice((n - 1) * PART, Math.min(file.size, n * PART)) }
+              );
+              var d = await res.json();
+              if (!res.ok || !d.ok) throw new Error(d.error || String(res.status));
+              etag = d.etag;
+              break;
+            } catch (err) {
+              if (attempt === MAX_RETRIES) throw err;
+              status.textContent = '第 ' + n + ' 片失败,重试 ' + attempt + '/' + MAX_RETRIES + '…';
+            }
+          }
+          state.done[n] = etag;
+          localStorage.setItem(key, JSON.stringify(state));
+          status.textContent = '已上传 ' + n + '/' + state.totalParts + ' 片';
+        }
+        status.textContent = '正在合并分片…';
+        var parts = [];
+        for (var m = 1; m <= state.totalParts; m++) parts.push({ partNumber: m, etag: state.done[m] });
+        var cr = await fetch('/files/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fileId: state.fileId, uploadId: state.uploadId, parts: parts })
+        });
+        var cd = await cr.json();
+        if (!cr.ok || !cd.ok) throw new Error(cd.error || String(cr.status));
+        localStorage.removeItem(key);
+        location.reload();
+      } catch (err) {
+        status.textContent = '上传失败:' + err.message + '。重新点击“上传”可从断点继续。';
+        btn.disabled = false;
+      }
+    })();
+  });
+})();
+`;
 
 const STYLE = `
 :root{color-scheme:dark}
@@ -206,6 +298,60 @@ function groupItems(items: VaultItem[]): Map<string, VaultItem[]> {
   return groups;
 }
 
+interface VaultFile {
+  id: string;
+  name: string;
+  size: number;
+  content_type: string;
+  created_at: string;
+}
+
+interface VaultUpload {
+  id: string;
+  upload_id: string;
+  key: string;
+  name: string;
+  size: number;
+  content_type: string;
+  total_parts: number;
+  created_at: string;
+}
+
+async function loadFiles(c: { env: VaultEnv['Bindings'] }): Promise<VaultFile[]> {
+  const { results } = await c.env.DB.prepare(
+    'SELECT id, name, size, content_type, created_at FROM vault_files ORDER BY created_at DESC, name LIMIT ?'
+  )
+    .bind(MAX_ITEMS_PER_PAGE)
+    .all<VaultFile>();
+  return results;
+}
+
+/** 文件名只做安全化处理(去控制字符与路径分隔符),不做白名单匹配。 */
+function safeFileName(raw: string): string {
+  const name = raw
+    .replace(/[\u0000-\u001f]/g, '')
+    .replace(/[/\\]+/g, '_')
+    .trim()
+    .slice(0, 200);
+  return name || '未命名文件';
+}
+
+function formatBytes(size: number): string {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** attachment 下载头:ASCII 兜底名 + RFC 5987 UTF-8 名,避免中文文件名乱码。 */
+function contentDisposition(name: string): string {
+  const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, "'") || 'download';
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+function fileBucket(c: { env: VaultEnv['Bindings'] }): R2Bucket | null {
+  return c.env.VAULT_FILES ?? null;
+}
+
 function renderGroups(items: VaultItem[], kind: 'link' | 'file'): string {
   const groups = groupItems(items.filter((item) => item.kind === kind));
   if (groups.size === 0) return '<p class="empty">暂无内容</p>';
@@ -229,7 +375,22 @@ function renderGroups(items: VaultItem[], kind: 'link' | 'file'): string {
   return html;
 }
 
-function vaultPage(items: VaultItem[], categories: string[]): string {
+function renderFiles(files: VaultFile[]): string {
+  if (files.length === 0) return '<p class="empty">暂无文件</p>';
+  let html = '<div class="group">';
+  for (const f of files) {
+    html += `<div class="row">
+      <span class="title"><a href="/files/download?fileId=${escapeHtml(f.id)}">${escapeHtml(f.name)}</a></span>
+      <span class="note">${formatBytes(f.size)} · ${escapeHtml(f.created_at.slice(0, 10))}</span>
+      <form method="post" action="/files/delete">
+        <input type="hidden" name="fileId" value="${escapeHtml(f.id)}">
+        <button class="ghost" type="submit" title="删除此文件">删除</button>
+      </form></div>`;
+  }
+  return html + '</div>';
+}
+
+function vaultPage(items: VaultItem[], categories: string[], files: VaultFile[]): string {
   const options = categories
     .map((category) => `<option value="${escapeHtml(category)}"></option>`)
     .join('');
@@ -244,6 +405,8 @@ function vaultPage(items: VaultItem[], categories: string[]): string {
 <section>${renderGroups(items, 'link')}</section>
 <h2>文件清单</h2>
 <section>${renderGroups(items, 'file')}</section>
+<h2>文件存储</h2>
+<section>${renderFiles(files)}</section>
 <details>
   <summary>添加条目</summary>
   <form method="post" action="/items" class="form-grid">
@@ -260,7 +423,18 @@ function vaultPage(items: VaultItem[], categories: string[]): string {
     <div class="full"><button type="submit">保存</button></div>
   </form>
 </details>
-<footer>内容仅存于 D1，不参与公开站构建 · 会话 7 天</footer>
+<details>
+  <summary>上传文件</summary>
+  <form method="post" action="/files" enctype="multipart/form-data" id="upload-form" class="form-grid">
+    <div class="full"><label for="upload-file">文件</label>
+      <input id="upload-file" name="file" type="file" required></div>
+    <div class="full"><span id="upload-status" role="status" class="note"></span></div>
+    <div class="full"><button type="submit">上传</button></div>
+    <noscript><p class="empty">脚本被禁用:仅支持 20MB 以内的表单直传。</p></noscript>
+  </form>
+</details>
+<script>${UPLOADER_SCRIPT}</script>
+<footer>内容仅存于 D1 与 R2，不参与公开站构建 · 会话 7 天</footer>
 </main></body></html>`;
 }
 
@@ -275,7 +449,7 @@ vaultApp.use('*', async (c, next) => {
   c.header('Referrer-Policy', 'no-referrer');
   c.header(
     'Content-Security-Policy',
-    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    "default-src 'none'; script-src 'sha256-rFgskyxuBNZcZAZN2nYJ9LWeO0oTSZIWWwuGqe7Rog4='; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
   );
 });
 
@@ -284,8 +458,8 @@ vaultApp.get('/', async (c) => {
     return c.html(loginPage('私密区尚未配置（缺少 VAULT_PASSWORD / VAULT_SECRET）。'), 503);
   }
   if (!(await sessionValid(c.env, getCookie(c, COOKIE_NAME)))) return c.html(loginPage());
-  const { items, categories } = await loadItems(c);
-  return c.html(vaultPage(items, categories));
+  const [{ items, categories }, files] = await Promise.all([loadItems(c), loadFiles(c)]);
+  return c.html(vaultPage(items, categories, files));
 });
 
 // 登录成功后的页面就渲染在 /login 上；刷新时重定向回 /（会话有效则直接显示内容）。
@@ -325,8 +499,8 @@ vaultApp.post('/login', async (c) => {
     maxAge: SESSION_SECONDS,
   });
   // 直接返回已登录页面而不是 303 跳转：弱网下少一次往返、少一个失败点。
-  const { items, categories } = await loadItems(c);
-  return c.html(vaultPage(items, categories));
+  const [{ items, categories }, files] = await Promise.all([loadItems(c), loadFiles(c)]);
+  return c.html(vaultPage(items, categories, files));
 });
 
 vaultApp.post('/logout', async (c) => {
@@ -382,6 +556,226 @@ vaultApp.get('/api/items', async (c) => {
     .bind(MAX_ITEMS_PER_PAGE)
     .all<VaultItem>();
   return c.json({ ok: true, items: results });
+});
+
+// ── 文件存储(R2)──────────────────────────────────────────────
+// 无脚本路径:multipart/form-data 表单直传(≤20MB);
+// 大文件路径:浏览器脚本分片 init → part* → complete(≤100MB,断点续传)。
+
+vaultApp.post('/files', async (c) => {
+  if (!(await sessionValid(c.env, getCookie(c, COOKIE_NAME)))) return c.redirect('/', 303);
+  const bucket = fileBucket(c);
+  if (!bucket) return c.html(noticePage('文件存储未配置。'), 503);
+  const body = await c.req.parseBody();
+  const file = body.file;
+  if (!file || typeof (file as File).stream !== 'function') {
+    return c.html(noticePage('没有选择文件。'), 400);
+  }
+  const upload = file as File;
+  if (upload.size === 0) return c.html(noticePage('文件为空。'), 400);
+  if (upload.size > MAX_FORM_UPLOAD) {
+    return c.html(
+      noticePage(
+        `表单直传限 ${formatBytes(MAX_FORM_UPLOAD)}，更大的文件请在启用脚本的浏览器中上传(自动分片)。`
+      ),
+      400
+    );
+  }
+  const name = safeFileName(upload.name);
+  const contentType = upload.type || 'application/octet-stream';
+  const id = crypto.randomUUID();
+  // 表单直传 ≤20MB,直接读成 ArrayBuffer 写入,避免 ReadableStream 类型摩擦。
+  await bucket.put(`f/${id}`, await upload.arrayBuffer(), { httpMetadata: { contentType } });
+  await c.env.DB.prepare(
+    'INSERT INTO vault_files (id, name, size, content_type, created_at) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(id, name, upload.size, contentType, new Date().toISOString())
+    .run();
+  return c.redirect('/', 303);
+});
+
+vaultApp.post('/files/init', async (c) => {
+  if (!(await sessionValid(c.env, getCookie(c, COOKIE_NAME)))) {
+    return c.json({ ok: false, error: 'unauthorized' }, 401);
+  }
+  const bucket = fileBucket(c);
+  if (!bucket) return c.json({ ok: false, error: 'storage_unavailable' }, 503);
+  // 顺带清理 7 天前的未完成上传记录(R2 侧未完成分片同样 7 天自动清理)。
+  await c.env.DB.prepare(
+    "DELETE FROM vault_uploads WHERE created_at < datetime('now', '-7 days')"
+  ).run();
+  let payload: unknown;
+  try {
+    payload = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: 'invalid_json' }, 400);
+  }
+  const p = (payload ?? {}) as Record<string, unknown>;
+  const name = safeFileName(typeof p.name === 'string' ? p.name : '');
+  const size = typeof p.size === 'number' ? Math.floor(p.size) : Number.NaN;
+  if (!Number.isFinite(size) || size <= 0) return c.json({ ok: false, error: 'invalid_size' }, 400);
+  if (size > MAX_FILE_SIZE) {
+    return c.json({ ok: false, error: 'too_large', max: MAX_FILE_SIZE }, 400);
+  }
+  const contentType =
+    typeof p.content_type === 'string' && p.content_type.trim()
+      ? p.content_type.trim().slice(0, 128)
+      : 'application/octet-stream';
+  const id = crypto.randomUUID();
+  const key = `f/${id}`;
+  const totalParts = Math.ceil(size / PART_SIZE);
+  const mpu = await bucket.createMultipartUpload(key);
+  await c.env.DB.prepare(
+    'INSERT INTO vault_uploads (id, upload_id, key, name, size, content_type, total_parts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  )
+    .bind(id, mpu.uploadId, key, name, size, contentType, totalParts, new Date().toISOString())
+    .run();
+  return c.json({ ok: true, fileId: id, uploadId: mpu.uploadId, partSize: PART_SIZE, totalParts });
+});
+
+vaultApp.put('/files/part', async (c) => {
+  if (!(await sessionValid(c.env, getCookie(c, COOKIE_NAME)))) {
+    return c.json({ ok: false, error: 'unauthorized' }, 401);
+  }
+  const bucket = fileBucket(c);
+  if (!bucket) return c.json({ ok: false, error: 'storage_unavailable' }, 503);
+  const fileId = c.req.query('fileId') ?? '';
+  const uploadId = c.req.query('uploadId') ?? '';
+  const partNumber = Number(c.req.query('partNumber') ?? '');
+  const row = fileId
+    ? await c.env.DB.prepare('SELECT * FROM vault_uploads WHERE id = ?')
+        .bind(fileId)
+        .first<VaultUpload>()
+    : undefined;
+  if (
+    !row ||
+    row.upload_id !== uploadId ||
+    !Number.isInteger(partNumber) ||
+    partNumber < 1 ||
+    partNumber > row.total_parts
+  ) {
+    return c.json({ ok: false, error: 'invalid_part' }, 400);
+  }
+  // R2 要求除最后一片外所有分片等大;按预期字节数精确校验,防止乱序/重复拼接。
+  const expected =
+    partNumber === row.total_parts ? row.size - (partNumber - 1) * PART_SIZE : PART_SIZE;
+  const data = await c.req.arrayBuffer();
+  if (data.byteLength !== expected) {
+    return c.json({ ok: false, error: 'bad_part_size', expected, got: data.byteLength }, 400);
+  }
+  // 注意 R2 的 resume 参数顺序是 (key, uploadId),与 createMultipartUpload(key) 的 key 对应。
+  const mpu = bucket.resumeMultipartUpload(row.key, row.upload_id);
+  const part = await mpu.uploadPart(partNumber, data);
+  return c.json({ ok: true, partNumber, etag: part.etag });
+});
+
+vaultApp.post('/files/complete', async (c) => {
+  if (!(await sessionValid(c.env, getCookie(c, COOKIE_NAME)))) {
+    return c.json({ ok: false, error: 'unauthorized' }, 401);
+  }
+  const bucket = fileBucket(c);
+  if (!bucket) return c.json({ ok: false, error: 'storage_unavailable' }, 503);
+  let payload: unknown;
+  try {
+    payload = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: 'invalid_json' }, 400);
+  }
+  const p = (payload ?? {}) as {
+    fileId?: unknown;
+    uploadId?: unknown;
+    parts?: unknown;
+  };
+  const fileId = typeof p.fileId === 'string' ? p.fileId : '';
+  const uploadId = typeof p.uploadId === 'string' ? p.uploadId : '';
+  const row = fileId
+    ? await c.env.DB.prepare('SELECT * FROM vault_uploads WHERE id = ?')
+        .bind(fileId)
+        .first<VaultUpload>()
+    : undefined;
+  if (!row || row.upload_id !== uploadId) return c.json({ ok: false, error: 'invalid_part' }, 400);
+  if (!Array.isArray(p.parts) || p.parts.length !== row.total_parts) {
+    return c.json({ ok: false, error: 'incomplete', totalParts: row.total_parts }, 400);
+  }
+  const seen = new Set<number>();
+  const parts: { partNumber: number; etag: string }[] = [];
+  for (const raw of p.parts) {
+    const item = raw as { partNumber?: unknown; etag?: unknown };
+    const number = Number(item?.partNumber);
+    const etag = typeof item?.etag === 'string' ? item.etag : '';
+    if (
+      !Number.isInteger(number) ||
+      number < 1 ||
+      number > row.total_parts ||
+      seen.has(number) ||
+      !etag
+    ) {
+      return c.json({ ok: false, error: 'incomplete' }, 400);
+    }
+    seen.add(number);
+    parts.push({ partNumber: number, etag });
+  }
+  parts.sort((a, b) => a.partNumber - b.partNumber);
+  const mpu = bucket.resumeMultipartUpload(row.key, row.upload_id);
+  await mpu.complete(parts);
+  await c.env.DB.prepare(
+    'INSERT INTO vault_files (id, name, size, content_type, created_at) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(row.id, row.name, row.size, row.content_type, new Date().toISOString())
+    .run();
+  await c.env.DB.prepare('DELETE FROM vault_uploads WHERE id = ?').bind(row.id).run();
+  return c.json({ ok: true, fileId: row.id });
+});
+
+vaultApp.get('/files/download', async (c) => {
+  if (!(await sessionValid(c.env, getCookie(c, COOKIE_NAME)))) return c.redirect('/', 303);
+  const bucket = fileBucket(c);
+  if (!bucket) return c.html(noticePage('文件存储未配置。'), 503);
+  const fileId = c.req.query('fileId') ?? '';
+  const row = fileId
+    ? await c.env.DB.prepare('SELECT * FROM vault_files WHERE id = ?')
+        .bind(fileId)
+        .first<VaultFile>()
+    : undefined;
+  if (!row) return c.html(noticePage('文件不存在。'), 404);
+  const object = await bucket.get(`f/${row.id}`);
+  if (!object) return c.html(noticePage('文件不存在(存储对象缺失)。'), 404);
+  // workers-types 的 R2 流类型与 WebWorker lib 的 ReadableStream 存在轻微类型摩擦,显式对齐。
+  const stream = object.body as unknown as ReadableStream;
+  // 裸 Response 不经过 vaultApp.use('*') 的统一头,这里显式补齐安全头;
+  // nosniff 对任意类型文件下载尤其重要,防止按内容嗅探出可执行类型。
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': row.content_type,
+      'Content-Length': String(object.size),
+      'Content-Disposition': contentDisposition(row.name),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+});
+
+vaultApp.post('/files/delete', async (c) => {
+  if (!(await sessionValid(c.env, getCookie(c, COOKIE_NAME)))) return c.redirect('/', 303);
+  const body = await c.req.parseBody();
+  const fileId = typeof body.fileId === 'string' ? body.fileId : '';
+  if (fileId) {
+    const bucket = fileBucket(c);
+    const row = await c.env.DB.prepare('SELECT id FROM vault_files WHERE id = ?')
+      .bind(fileId)
+      .first<{ id: string }>();
+    if (row) {
+      // 对象可能已不存在(如 R2 生命周期策略),删除失败不阻塞索引清理。
+      try {
+        await bucket?.delete(`f/${fileId}`);
+      } catch {
+        // 忽略:索引与对象的一致性由人工对账
+      }
+      await c.env.DB.prepare('DELETE FROM vault_files WHERE id = ?').bind(fileId).run();
+    }
+  }
+  return c.redirect('/', 303);
 });
 
 vaultApp.get('/favicon.ico', (c) => c.body(null, 204));

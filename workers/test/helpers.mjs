@@ -32,6 +32,7 @@ export async function createBackend(options = {}) {
     script: code,
     compatibilityDate: '2026-08-01',
     d1Databases: ['DB'],
+    r2Buckets: ['VAULT_FILES'],
     host: '127.0.0.1',
     port: 0,
     cf: false,
@@ -93,7 +94,53 @@ export async function createBackend(options = {}) {
       return readResponse(response);
     },
     db: () => worker.getD1Database('DB'),
+    r2: () => worker.getR2Bucket('VAULT_FILES'),
+    // 透传二进制/表单请求体(FormData、Buffer、Uint8Array)，用于文件上传与分片。
+    // 不做 JSON 序列化，也不预设 content-type，返回原始 Response 便于读取字节。
+    raw: async (method, path, { body, headers = {}, init = {} } = {}) => {
+      const response = await worker.dispatchFetch(new URL(path, url), {
+        method,
+        headers,
+        body,
+        duplex: 'half',
+        redirect: 'manual',
+        ...init,
+      });
+      return {
+        status: response.status,
+        headers: response.headers,
+        text: () => response.text(),
+        json: () => response.json(),
+        arrayBuffer: () => response.arrayBuffer(),
+      };
+    },
     dispose: () => worker.dispose(),
+  };
+}
+
+/**
+ * 手工构造 multipart/form-data 请求体。
+ * miniflare 内置的 undici 不认识 Node 全局 FormData(实例判断失败后 body 被降级为
+ * text/plain),所以测试里不用 FormData 对象,直接拼字节 + 显式 boundary。
+ */
+export function multipartBody(fields) {
+  const boundary = `----menav-test-boundary-${Math.random().toString(36).slice(2)}`;
+  const parts = [];
+  for (const f of fields) {
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="${f.name}"; filename="${f.filename}"\r\n` +
+          `Content-Type: ${f.contentType}\r\n\r\n`
+      )
+    );
+    parts.push(Buffer.from(f.bytes));
+    parts.push(Buffer.from('\r\n'));
+  }
+  parts.push(Buffer.from(`--${boundary}--\r\n`));
+  return {
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    body: new Uint8Array(Buffer.concat(parts)),
   };
 }
 
